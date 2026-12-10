@@ -2,24 +2,24 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-#GENERAL NOTES
-#online encoder = student learns image representations using backprop
-#momentum encoder = teacher produces stables representations using ema
+# GENERAL NOTES
+# online encoder = student learns image representations using backprop
+# momentum encoder = teacher produces stables representations using ema
 
-#query = representation of the current images first augmented view (from online encoder)
-#key = representation of the current images second augmented view (from momentum encoder)
+# query = representation of the current images first augmented view (from online encoder)
+# key = representation of the current images second augmented view (from momentum encoder)
 
-#queue = collection of key representaitons saved from prev batches (from momentum encoder)
+# queue = collection of key representaitons saved from prev batches (from momentum encoder)
 
-#Suppose we have:
-#- queries: [8, 128] — eight current online representations
-#- keys: [8, 128] — their corresponding momentum representations
-#- queue: [100, 128] — 100 previously stored momentum representations
-#The resulting logits tensor has shape [8, 101]
+# Suppose we have:
+# - queries: [8, 128] — eight current online representations
+# - keys: [8, 128] — their corresponding momentum representations
+# - queue: [100, 128] — 100 previously stored momentum representations
+# The resulting logits tensor has shape [8, 101]
+
 
 class SCELoss(nn.Module):
-    """
-    Similarity Contrastive Estimation loss.
+    """Similarity Contrastive Estimation loss.
 
     Reference:
     https://arxiv.org/abs/2111.14585
@@ -28,7 +28,7 @@ class SCELoss(nn.Module):
     def __init__(
         self,
         temperature: float = 0.2,
-        target_temperature: float = 0.05, #smaller = teacher favors the most similar examples
+        target_temperature: float = 0.05,  # smaller = teacher favors the most similar examples
         lambda_weight: float = 0.5,
     ):
         super().__init__()
@@ -47,43 +47,39 @@ class SCELoss(nn.Module):
             raise ValueError("lambda_weight must be between 0 and 1")
 
     def forward(self, queries, keys, queue):
-        #normalize to unit length
+        # normalize to unit length
         queries = F.normalize(queries, dim=-1)
         keys = F.normalize(keys, dim=-1)
         queue = F.normalize(queue, dim=-1)
 
-        #similarity to the matching positive key
+        # similarity to the matching positive key
         positive_logits = (queries * keys).sum(dim=-1, keepdim=True)
 
-        #similarities to stored queue representations
+        # similarities to stored queue representations
         negative_logits = queries @ queue.T
 
-        #put the positive match at column 0
-        logits = torch.cat(
-            [positive_logits, negative_logits],
-            dim=1
-        ) / self.temperature
+        # put the positive match at column 0
+        logits = torch.cat([positive_logits, negative_logits], dim=1) / self.temperature
 
-        '''Rather than treating all queued representations as equally incorrect targets,
-        the momentum encoder measures their relative similarity'''
-        # Teacher similarities to stored queue representations
+        """Rather than treating all queued representations as equally incorrect targets,
+        the momentum encoder measures their relative similarity"""
+
+        # No relational targets exist when the queue is empty.
+        if queue.shape[0] == 0:
+            return -F.log_softmax(logits, dim=1)[:, 0].mean()
+
+        # Teacher similarities to previously stored keys.
         relational_logits = keys @ queue.T
 
-        # Algorithm 1: prepend a zero logit for the positive pair
-        positive_teacher_logits = torch.zeros(
-            (keys.shape[0], 1),
-            device=keys.device,
-            dtype=keys.dtype,
-        )
-
-        teacher_logits = torch.cat(
-            [positive_teacher_logits, relational_logits],
+        # Normalize only across the queued representations.
+        negative_probs = F.softmax(
+            relational_logits / self.target_temperature,
             dim=1,
         )
 
-        # Soft relational targets
-        relational_probs = F.softmax(
-            teacher_logits / self.target_temperature,
+        # The positive has zero probability in the relational distribution.
+        relational_probs = torch.cat(
+            [torch.zeros_like(positive_logits), negative_probs],
             dim=1,
         )
 
@@ -91,13 +87,13 @@ class SCELoss(nn.Module):
         hard_targets = torch.zeros_like(relational_probs)
         hard_targets[:, 0] = 1.0
 
-        #put into one target distribution
+        # put into one target distribution
         targets = (
             self.lambda_weight * hard_targets
             + (1 - self.lambda_weight) * relational_probs
         )
 
-        '''calculating the sce loss'''
+        """calculating the sce loss"""
         # Numerical stability: compute log probabilities directly
         log_probs = F.log_softmax(logits, dim=1)
 

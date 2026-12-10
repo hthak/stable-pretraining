@@ -53,7 +53,8 @@ class SCE(MoCov2):
             pretrained=pretrained,
         )
 
-        self.optim = optim
+        if optim is not None:
+            self.optim = optim
 
         # Connect SCE loss function
         self.sce_loss = SCELoss(

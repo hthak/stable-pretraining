@@ -112,23 +112,19 @@ def test_sce_teacher_gradients_detached():
     assert queue.grad is None
 
 
-# for valid probability distribution
 def test_sce_soft_targets_sum_to_one(representations):
     _, keys, queue = representations
 
     keys = F.normalize(keys, dim=-1)
     queue = F.normalize(queue, dim=-1)
 
-    teacher_logits = torch.cat(
-        [
-            torch.zeros(keys.shape[0], 1),
-            keys @ queue.T,
-        ],
+    negative_probs = F.softmax(
+        (keys @ queue.T) / 0.05,
         dim=1,
     )
 
-    relational_probs = F.softmax(
-        teacher_logits / 0.05,
+    relational_probs = torch.cat(
+        [torch.zeros(keys.shape[0], 1), negative_probs],
         dim=1,
     )
 
@@ -136,12 +132,16 @@ def test_sce_soft_targets_sum_to_one(representations):
     hard_targets[:, 0] = 1.0
 
     lam = 0.5
-
     targets = lam * hard_targets + (1 - lam) * relational_probs
 
     torch.testing.assert_close(
         targets.sum(dim=1),
         torch.ones(keys.shape[0]),
+    )
+
+    torch.testing.assert_close(
+        targets[:, 0],
+        torch.full((keys.shape[0],), lam),
     )
 
 
@@ -171,8 +171,13 @@ def test_sce_matches_manual_calculation():
     student_logits = torch.tensor([[1.0, 0.0, -1.0]]) / temperature
 
     # Teacher: zero positive logit followed by queue similarities
-    teacher_logits = torch.tensor([[0.0, 0.0, -1.0]]) / target_temperature
-    relational_probs = F.softmax(teacher_logits, dim=1)
+    teacher_logits = torch.tensor([[0.0, -1.0]]) / target_temperature
+    negative_probs = F.softmax(teacher_logits, dim=1)
+
+    relational_probs = torch.cat(
+        [torch.zeros(1, 1), negative_probs],
+        dim=1,
+    )
 
     hard_targets = torch.tensor([[1.0, 0.0, 0.0]])
 
