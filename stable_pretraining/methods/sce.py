@@ -24,6 +24,13 @@ class SCEOutput(ModelOutput):
 class SCE(MoCov2):
     """Similarity Contrastive Estimation SSL method.
 
+    Uses a queue of momentum-teacher key embeddings from previous
+    training batches. Under DDP, teacher keys are gathered across
+    all ranks before being enqueued, so every rank maintains the
+    same global queue rather than a GPU-local queue.
+
+    Equal per-rank training batch sizes are required for DDP.
+
     Reference:
         https://arxiv.org/abs/2111.14585
     """
