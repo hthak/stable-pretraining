@@ -44,7 +44,7 @@ __all__ = [
     "VICRegLoss",
     "BarlowTwinsLoss",
     "NTXEntLoss",
-    "SCELoss"
+    "SCELoss",
     "SwAVLoss",
     "CLIPLoss",
     # Reconstruction

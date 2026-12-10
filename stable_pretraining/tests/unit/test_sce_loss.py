@@ -4,6 +4,7 @@ import torch.nn.functional as F
 
 from stable_pretraining.losses.sce import SCELoss
 
+pytestmark = pytest.mark.unit
 
 @pytest.fixture
 def representations():

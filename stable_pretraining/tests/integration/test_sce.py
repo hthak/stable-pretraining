@@ -2,11 +2,13 @@ import lightning as pl
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
+import pytest
 
 from stable_pretraining.methods.sce import SCE
 from stable_pretraining.callbacks.sce_queue import SCEQueueCallback
 from stable_pretraining.callbacks.teacher_student import TeacherStudentCallback
 
+pytestmark = pytest.mark.integration
 
 class TinyDataset(Dataset):
     def __len__(self):
@@ -140,6 +142,7 @@ def test_sce_inference():
     assert output.embedding.shape == (2, 64)
     assert output.embedding.requires_grad is False
     assert model.queue.get().shape == (0, 32)
+
 
 def test_sce_multiview_input():
     model = make_model()

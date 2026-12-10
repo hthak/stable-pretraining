@@ -97,10 +97,6 @@ class SCELoss(nn.Module):
             + (1 - self.lambda_weight) * relational_probs
         )
 
-        '''print("Target shape:", targets.shape)
-        print("Target row sums:", targets.sum(dim=1))
-        print("Positive target values:", targets[:, 0])'''
-
         '''calculating the sce loss'''
         # Numerical stability: compute log probabilities directly
         log_probs = F.log_softmax(logits, dim=1)
