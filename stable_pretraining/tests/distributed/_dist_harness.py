@@ -658,3 +658,72 @@ def w_clip_crossgpu_matches_global(rank, world_size):
 
     ref = _ref_clip_global(feats_i_global, feats_j_global, 0.07)
     assert torch.allclose(avg, ref, atol=1e-5), (avg, ref)
+
+
+def w_sce_two_process_training(rank, world_size):
+    """Run SCE forward, backward, and optimizer steps under real CPU DDP."""
+    from stable_pretraining.methods.sce import SCE
+
+    torch.manual_seed(42)
+
+    backbone = nn.Sequential(
+        nn.Conv2d(3, 16, 3, padding=1),
+        nn.ReLU(),
+        nn.AdaptiveAvgPool2d(1),
+        nn.Flatten(),
+        nn.Linear(16, 64),
+    )
+
+    model = SCE(
+        encoder_name=backbone,
+        projector_dims=(64, 32),
+        queue_length=16,
+    )
+
+    ddp_model = torch.nn.parallel.DistributedDataParallel(model)
+    optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=1e-3)
+
+    expected_batches = []
+
+    for step in range(2):
+        # Each rank receives different training images.
+        torch.manual_seed(1000 + rank * 100 + step)
+
+        batch = {
+            "view1": torch.randn(2, 3, 32, 32),
+            "view2": torch.randn(2, 3, 32, 32),
+        }
+
+        optimizer.zero_grad()
+        output = ddp_model(batch, stage="fit")
+
+        # Gather the expected teacher keys from both ranks.
+        gathered = [torch.empty_like(output.keys) for _ in range(world_size)]
+
+        torch.distributed.all_gather(gathered, output.keys.detach())
+        expected_batches.append(torch.cat(gathered, dim=0))
+
+        # Check that the queue contains all keys from both ranks.
+        expected_queue = torch.cat(expected_batches, dim=0)
+
+        torch.testing.assert_close(
+            model.queue.get(),
+            expected_queue,
+            rtol=1e-5,
+            atol=1e-6,
+        )
+
+        assert torch.isfinite(output.loss)
+        assert output.queries.shape == (2, 32)
+        assert model.queue.get().shape == (
+            2 * world_size * (step + 1),
+            32,
+        )
+
+        output.loss.backward()
+
+        # Gradients should update the student, not the EMA teacher.
+        assert all(p.grad is None for p in model.backbone.teacher.parameters())
+        assert all(p.grad is None for p in model.projector.teacher.parameters())
+
+        optimizer.step()

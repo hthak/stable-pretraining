@@ -6,8 +6,9 @@ Unreleased
 
 - ``SCE`` (Similarity Contrastive Estimation): combines instance
   discrimination with relational similarity targets from a momentum teacher.
-  Includes ``SCELoss``, a student-teacher encoder, an embedding queue,
-  ``SCEQueueCallback``, unit and integration tests, and usage documentation.
+  Includes ``SCELoss``, a student-teacher encoder, an automatically updated
+  embedding queue, a reusable ``sce`` forward function, unit and integration
+  tests, and usage documentation.
   Registered in ``stable_pretraining.methods`` and ``METHODS.md``
   (PR #485).
 - ``PMSN`` (Prior Matching for Siamese Networks): extends ``MSN`` by replacing

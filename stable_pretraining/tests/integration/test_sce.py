@@ -1,16 +1,19 @@
 import lightning as pl
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Dataset
 import pytest
+import stable_pretraining as spt
 
+from torch.utils.data import DataLoader, Dataset
 from stable_pretraining.methods.sce import SCE
-from stable_pretraining.callbacks.sce_queue import SCEQueueCallback
 from stable_pretraining.callbacks.teacher_student import TeacherStudentCallback
 
 pytestmark = pytest.mark.integration
 
+
 class TinyDataset(Dataset):
+    """Synthetic two-view dataset for SCE integration tests."""
+
     def __len__(self):
         return 8
 
@@ -43,37 +46,34 @@ def make_model(optim=None):
 
 def test_sce_forward_and_queue():
     model = make_model()
-    callback = SCEQueueCallback()
 
     batch = {
         "view1": torch.randn(2, 3, 32, 32),
         "view2": torch.randn(2, 3, 32, 32),
     }
 
+    assert model.queue.get().shape == (0, 32)
+
     output = model(batch, stage="fit")
 
     assert output.queries.shape == (2, 32)
     assert output.keys.shape == (2, 32)
     assert torch.isfinite(output.loss)
-    assert model.queue.get().shape == (0, 32)
 
-    callback.on_train_batch_end(
-        trainer=None,
-        pl_module=model,
-        outputs=output,
-        batch=batch,
-        batch_idx=0,
-    )
-
+    # The forward function should update the queue automatically.
     assert model.queue.get().shape == (2, 32)
+
+    # A second batch should append two more keys.
+    output2 = model(batch, stage="fit")
+
+    assert torch.isfinite(output2.loss)
+    assert model.queue.get().shape == (4, 32)
 
 
 def test_sce_lightning_training():
     torch.manual_seed(42)
 
-    model = make_model(
-        optim={"optimizer": {"type": "AdamW", "lr": 1e-3}}
-    )
+    model = make_model(optim={"optimizer": {"type": "AdamW", "lr": 1e-3}})
 
     student_before = model.projector.student[0].weight.detach().clone()
     teacher_before = model.projector.teacher[0].weight.detach().clone()
@@ -82,10 +82,7 @@ def test_sce_lightning_training():
         accelerator="cpu",
         devices=1,
         max_steps=3,
-        callbacks=[
-            SCEQueueCallback(),
-            TeacherStudentCallback(),
-        ],
+        callbacks=[TeacherStudentCallback()],
         logger=False,
         enable_checkpointing=False,
         enable_progress_bar=False,
@@ -112,7 +109,16 @@ def test_sce_checkpoint_state():
     torch.manual_seed(42)
 
     model = make_model()
-    model.enqueue_keys(torch.randn(6, 32))
+
+    # Populate the queue through normal training forwards.
+    for _ in range(3):
+        batch = {
+            "view1": torch.randn(2, 3, 32, 32),
+            "view2": torch.randn(2, 3, 32, 32),
+        }
+        model(batch, stage="fit")
+
+    assert model.queue.get().shape == (6, 32)
 
     saved_state = model.state_dict()
 
@@ -159,4 +165,135 @@ def test_sce_multiview_input():
     assert output.queries.shape == (2, 32)
     assert output.keys.shape == (2, 32)
     assert torch.isfinite(output.loss)
-    assert model.queue.get().shape == (0, 32)
+    assert model.queue.get().shape == (2, 32)
+
+
+def test_sce_single_view_validation():
+    model = make_model()
+
+    train_batch = {
+        "view1": torch.randn(2, 3, 32, 32),
+        "view2": torch.randn(2, 3, 32, 32),
+    }
+
+    model(train_batch, stage="fit")
+    queue_before = model.queue.get().clone()
+
+    model.eval()
+
+    val_batch = {
+        "image": torch.randn(2, 3, 32, 32),
+        "label": torch.tensor([0, 1]),
+    }
+
+    output = model(val_batch, stage="validate")
+
+    assert output.embedding.shape == (2, 64)
+    assert torch.equal(output.label, val_batch["label"])
+    assert output.loss is None
+    assert torch.equal(model.queue.get(), queue_before)
+
+
+def test_sce_manager_checkpoint_resume(tmp_path):
+    """Verify SCE training and full checkpoint resume through Manager."""
+    torch.manual_seed(42)
+
+    def make_data():
+        return spt.data.DataModule(
+            train=DataLoader(
+                TinyDataset(),
+                batch_size=2,
+                num_workers=0,
+            )
+        )
+
+    def make_trainer(max_steps, callbacks=None):
+        return pl.Trainer(
+            accelerator="cpu",
+            devices=1,
+            max_steps=max_steps,
+            callbacks=callbacks or [],
+            logger=False,
+            enable_checkpointing=False,
+            enable_progress_bar=False,
+            enable_model_summary=False,
+            num_sanity_val_steps=0,
+        )
+
+    optim = {"optimizer": {"type": "AdamW", "lr": 1e-3}}
+
+    # First run: train for two optimization steps.
+    model1 = make_model(optim=optim)
+    trainer1 = make_trainer(max_steps=2)
+
+    manager1 = spt.Manager(
+        trainer=trainer1,
+        module=model1,
+        data=make_data(),
+        seed=42,
+    )
+    manager1()
+
+    assert trainer1.global_step == 2
+    assert model1.queue.get().shape == (4, 32)
+
+    # Save the actual Lightning training checkpoint.
+    checkpoint_path = tmp_path / "sce_resume.ckpt"
+    trainer1.save_checkpoint(str(checkpoint_path))
+    assert checkpoint_path.is_file()
+
+    # Confirm the checkpoint contains optimizer state.
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    assert checkpoint["global_step"] == 2
+    assert len(checkpoint["optimizer_states"]) > 0
+
+    # Capture the queue and EMA teacher state before resuming.
+    expected_state = {
+        name: value.detach().cpu().clone()
+        for name, value in model1.state_dict().items()
+        if name.startswith(
+            (
+                "queue.",
+                "backbone.teacher.",
+                "projector.teacher.",
+            )
+        )
+    }
+    assert expected_state
+
+    class VerifyRestoredState(pl.Callback):
+        def __init__(self):
+            self.checked = False
+
+        def on_train_start(self, trainer, pl_module):
+            # Check immediately after restoration,
+            # before any additional training batches.
+            assert trainer.global_step == 2
+
+            restored_state = pl_module.state_dict()
+            for name, expected in expected_state.items():
+                torch.testing.assert_close(
+                    restored_state[name].cpu(),
+                    expected,
+                )
+
+            self.checked = True
+
+    # Second run: restore and continue to step four.
+    verifier = VerifyRestoredState()
+    model2 = make_model(optim=optim)
+    trainer2 = make_trainer(max_steps=4, callbacks=[verifier])
+
+    manager2 = spt.Manager(
+        trainer=trainer2,
+        module=model2,
+        data=make_data(),
+        seed=42,
+        ckpt_path=str(checkpoint_path.resolve()),
+        weights_only=False,
+    )
+    manager2()
+
+    assert verifier.checked
+    assert trainer2.global_step == 4
+    assert model2.queue.get().shape == (8, 32)
