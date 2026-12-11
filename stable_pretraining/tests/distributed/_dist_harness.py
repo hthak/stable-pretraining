@@ -727,3 +727,72 @@ def w_sce_two_process_training(rank, world_size):
         assert all(p.grad is None for p in model.projector.teacher.parameters())
 
         optimizer.step()
+
+
+def w_sce_ddp_matches_single_process(rank, world_size):
+    """Two-process DDP SCE == single-process SCE on the global batch.
+
+    SCE gathers the teacher keys from every rank into its queue. After each
+    step, the mean per-rank loss, the DDP-averaged gradients and the queue must
+    match one process training on the concatenated global batch.
+    """
+    import copy
+    from unittest import mock
+
+    import stable_pretraining.forward as spt_forward
+    from stable_pretraining.methods.sce import SCE
+
+    torch.manual_seed(0)  # identical initial weights on every rank
+    backbone = nn.Sequential(
+        nn.Conv2d(3, 16, 3, padding=1),
+        nn.ReLU(),
+        nn.AdaptiveAvgPool2d(1),
+        nn.Flatten(),
+        nn.Linear(16, 64),
+    )
+    model = SCE(encoder_name=backbone, projector_dims=(64, 32), queue_length=64)
+    reference = copy.deepcopy(model)
+    ddp_model = torch.nn.parallel.DistributedDataParallel(model)
+    optimizer = torch.optim.SGD(ddp_model.parameters(), lr=0.1)
+    ref_optimizer = torch.optim.SGD(reference.parameters(), lr=0.1)
+
+    b = 3
+    # Identical global batches on every rank; each rank trains on its slice.
+    generator = torch.Generator().manual_seed(1)
+    for step in range(3):
+        global_batch = {
+            "view1": torch.randn(b * world_size, 3, 16, 16, generator=generator),
+            "view2": torch.randn(b * world_size, 3, 16, 16, generator=generator),
+        }
+        local_batch = {k: v[rank * b : (rank + 1) * b] for k, v in global_batch.items()}
+
+        optimizer.zero_grad()
+        out = ddp_model(local_batch, stage="fit")
+        out.loss.backward()  # DDP averages the gradients over ranks
+        mean_loss = out.loss.detach().clone()
+        dist.all_reduce(mean_loss)
+        mean_loss /= world_size
+
+        # Reference: one process on the global batch, with no communication.
+        ref_optimizer.zero_grad()
+        with mock.patch.object(spt_forward, "all_gather", lambda t, *a, **k: [t]):
+            ref = reference(global_batch, stage="fit")
+        ref.loss.backward()
+
+        torch.testing.assert_close(mean_loss, ref.loss.detach(), rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(model.queue.get(), reference.queue.get())
+        ref_params = dict(reference.named_parameters())
+        compared = 0
+        for name, p in model.named_parameters():
+            ref_grad = ref_params[name].grad
+            if p.grad is None:
+                assert ref_grad is None, name
+                continue
+            torch.testing.assert_close(
+                p.grad, ref_grad, rtol=1e-5, atol=1e-6, msg=f"step {step}: {name}"
+            )
+            compared += 1
+        assert compared > 0
+
+        optimizer.step()
+        ref_optimizer.step()
