@@ -1,7 +1,6 @@
 """Reproducible CIFAR-10 frozen-feature kNN comparison: untrained, SCE, MoCo v2.
 
-Place this script at benchmarks/cifar10/sce_vs_mocov2.py inside the
-stable-pretraining repository and run, for example:
+Run from the repository root, for example:
 
     python benchmarks/cifar10/sce_vs_mocov2.py \
         --epochs 1 --train-limit 1024 --limit-batches 4 \
@@ -397,7 +396,7 @@ def train_method(method, args, datasets, device, output_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--method", choices=("sce", "mocov2", "both"), default="both")
-    parser.add_argument("--data-dir", type=Path, default=Path("/content/cifar10_data"))
+    parser.add_argument("--data-dir", type=Path, default=Path("data/cifar10"))
     parser.add_argument("--output-dir", type=Path, default=Path("runs/sce_vs_mocov2"))
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=128)

@@ -170,7 +170,7 @@ def test_sce_matches_manual_calculation():
     # Student: positive similarity followed by queue similarities
     student_logits = torch.tensor([[1.0, 0.0, -1.0]]) / temperature
 
-    # Teacher: zero positive logit followed by queue similarities
+    # Teacher: queue similarities only; the positive gets zero relational probability
     teacher_logits = torch.tensor([[0.0, -1.0]]) / target_temperature
     negative_probs = F.softmax(teacher_logits, dim=1)
 
